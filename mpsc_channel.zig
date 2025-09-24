@@ -1,4 +1,4 @@
-//! 在mpsc_queue基础上更高级一点的包装。加入了线程空闲时等待与通信机制。
+//! A higher-level wrapper over `mpsc_queue`, adding thread waiting and synchronization mechanisms.
 
 const std = @import("std");
 const mpsc_queue = @import("mpsc_queue");
@@ -24,20 +24,19 @@ pub fn MpscChannel(MpscQueue: type) type {
         consumer_sync: ConsumerSyncBlock align(std.atomic.cache_line) = .{},
         producer_sync: ProducerSyncBlock align(std.atomic.cache_line) = .{},
         const ConsumerSyncBlock = struct {
-            // 消费者进入等待状态时，它被设置为消费者的`consume_cursor_to_claim`
-            // 这是考虑到`publishProduced`可以乱序生产，并不是所有生产都应该唤醒消费者，只有消费者确实正在等待的那个ticket的生产才应当唤醒消费者。
-            // 当消费者从等待状态恢复，压根不需要重置此量，因为每个ticket只会被生产者生产一次，下一次生产者再生产，就不是这个ticket了。
-            // 这个值初始化为Sequence的最大值。如果运行了50年，消费者从未阻塞，生产者撞到了Sequence最大值怎么办？
-            // 答案是，让它撞，因为在此等坏情况下也不过是生产者发送了一个多余的signal，没有什么危害性。
+            // Set to consumer's `consume_cursor_to_claim` on wait entry.
+            // Accounts for out-of-order `publishProduced`; only the waited ticket's producer wakes.
+            // No reset on exit—next production is a new ticket.
+            // Init to max Sequence; 50-year wraparound collision? Harmless spurious signal.
             ticket_consumer_waiting_for: std.atomic.Value(Sequence) = .init(~@as(Sequence, 0)),
             cond: std.Thread.Condition = .{},
             mutex: std.Thread.Mutex = .{},
             done: bool = false,
         };
         const ProducerSyncBlock = struct {
-            // `num_producer_waiting`是普通生产等待与强制批量生产等待之和。一旦存在强制批量生产，必须为broadcast而非signal。
+            // Sum of single + batch waiters. Broadcast if any batch.
             num_producer_waiting: std.atomic.Value(usize) = .init(0),
-            // 批量生产者每当唤醒后陷入等待时重新竞标此最小值。
+            // Batches re-bid min on wait.
             smallest_batch_size: usize = ~@as(usize, 0),
             vacancy_avail_cond: std.Thread.Condition = .{},
             vacancy_sufficient_cond: std.Thread.Condition = .{},
@@ -45,7 +44,7 @@ pub fn MpscChannel(MpscQueue: type) type {
         };
         pub fn claimProduce(self: *@This(), cache: *ProducerLocal, on_wait: ?*Pollable) struct { ProduceTicket, *T } {
             if (runtime_safety) {
-                // 对于mpsc_channel而言，任何已申请而未发布的生产都有可能导致死锁。
+                // Unpublished claims risk deadlock.
                 std.debug.assert(cache.unpublished_produce == 0);
             }
             return self.mpsc_queue_ref.claimProduce(cache) catch {
@@ -72,9 +71,9 @@ pub fn MpscChannel(MpscQueue: type) type {
         }
         pub fn claimProduceMultipleExact(self: *@This(), count: usize, cache: *ProducerLocal, on_wait: ?*Pollable) ProduceTickets {
             if (runtime_safety) {
-                // 对于mpsc_channel而言，任何已申请而未发布的生产都有可能导致死锁。
+                // Unpublished/deadlock risks.
                 std.debug.assert(cache.unpublished_produce == 0);
-                // 请求超过capacity数量必然导致死锁。此外，请求数量为1也是浪费性能的，应该禁止。
+                // Requesting more than capacity will deadlock. Also, requesting `count == 1` is wasteful; use single produce instead.
                 std.debug.assert(count <= self.mpsc_queue_ref.getCapacity() and count > 1);
             }
             return self.mpsc_queue_ref.claimProduceMultipleExact(count, cache) catch {
@@ -102,20 +101,20 @@ pub fn MpscChannel(MpscQueue: type) type {
         }
         pub fn publishProducedUnsafe(self: *@This(), produce_ticket: ProduceTicket) void {
             self.mpsc_queue_ref.publishProducedUnsafe(produce_ticket);
-            // [参见](https://github.com/ziglang/zig/pull/21585)
-            // zig已经删除了`@fence`，因此，为了阻止实际的生产被重排到读取消费者等待票据之后，采用`fetchXor`逻辑，
-            // 本质是`load(..., .release)`的Rmw操作版本，因为直接对`load`采用`.release`内存序是不被允许的。
+            // [See](https://github.com/ziglang/zig/pull/21585)
+            // Zig removed `@fence`, so we use `fetchXor` to prevent reordering of production after reading consumer waiting ticket.
+            // This is essentially an Rmw version of `load(..., .release)`, as direct `load` with `.release` order is not allowed.
             if (produce_ticket.v == self.consumer_sync.ticket_consumer_waiting_for.fetchXor(0, .release)) {
                 self.consumer_sync.mutex.lock();
-                // 在锁内没有再进行二次检查消费者等待票据，因为对应的防御措施在消费者端已经做了。
-                // 由于没有二次检查，有概率产生错误的唤醒，但概率极低。
+                // No secondary check of consumer waiting ticket, as consumer-side defenses suffice.
+                // This may cause rare spurious wake-ups, but they’re low-probability.
                 self.consumer_sync.cond.signal();
                 self.consumer_sync.mutex.unlock();
             }
         }
         pub fn claimConsume(self: *@This(), cache: *ConsumerLocal, on_wait: ?*Pollable) !struct { ConsumeTicket, *T } {
             if (runtime_safety) {
-                // 阻止过度申请consume行为导致死锁。
+                // Prevent over-claim deadlock.
                 std.debug.assert(cache.consume_cursor_to_claim -% cache.consume_cursor_to_release < self.mpsc_queue_ref.getCapacity());
             }
             return self.mpsc_queue_ref.claimConsume(cache) catch {
@@ -129,16 +128,14 @@ pub fn MpscChannel(MpscQueue: type) type {
                 }
                 self.consumer_sync.mutex.lock();
                 defer self.consumer_sync.mutex.unlock();
-                // [参见](https://github.com/ziglang/zig/pull/21585)
-                // zig已经删除了`@fence`，因此，为了阻止二次确认被被重排到设置消费者等待票据之前，采用`swap`逻辑，
-                // 本质是`store(..., .acquire)`的Rmw操作版本，因为直接对`store`采用`.acquire`内存序是不被允许的。
+                // [See](https://github.com/ziglang/zig/pull/21585)
+                // Zig removed `@fence`, so we use `swap` to prevent reordering of secondary check before setting consumer waiting ticket.
+                // This is essentially an Rmw version of `store(..., .acquire)`, as direct `store` with `.acquire` order is not allowed.
                 _ = self.consumer_sync.ticket_consumer_waiting_for.swap(cache.consume_cursor_to_claim, .acquire);
-                // 确保不会错过唤醒。
-                // 例如，如果在上面的`ticket_consumer_waiting_for`设置前，刚好生产者生产完毕同时进行了`ticket_consumer_waiting_for`校验。
-                // 那么，此时如果直接进行等待，将会错过唤醒机会，永久地睡过去。再进行一次claimConsume进行检查才是安全的。
-                // 此处的检查可能导致生产端发送一次冗余的信号，但没什么危害。
+                // Ensure no missed wake (e.g., producer checked before update).
+                // Redundant claim may cause harmless extra signal.
                 const ticket, const item_ref = self.mpsc_queue_ref.claimConsume(cache) catch blk: {
-                    // 由于存在虚假唤醒的可能（无可避免的50年一遇虚假信号，以及生产端自身未做二次校验带来的虚假唤醒可能），此次需要用`while`保证。
+                    // Handle spurious wakes (50-year false or no-producer recheck); use while.
                     while (!self.consumer_sync.done) {
                         self.consumer_sync.cond.wait(&self.consumer_sync.mutex);
                         break :blk self.mpsc_queue_ref.claimConsume(cache) catch continue;
@@ -149,17 +146,17 @@ pub fn MpscChannel(MpscQueue: type) type {
         }
         pub fn releaseConsumedUnsafe(self: *@This(), consume_ticket: ConsumeTicket) void {
             self.mpsc_queue_ref.releaseConsumedUnsafe(consume_ticket);
-            // [参见](https://github.com/ziglang/zig/pull/21585)
-            // zig已经删除了`@fence`，因此，为了阻止实际的生产被重排到读取消费者等待票据之后，采用`fetchXor`逻辑，
-            // 本质是`load(..., .release)`的Rmw操作版本，因为直接对`load`采用`.release`内存序是不被允许的。
+            // [See](https://github.com/ziglang/zig/pull/21585)
+            // Zig removed `@fence`, so we use `fetchXor` to prevent reordering of production after reading producer waiting count.
+            // This is essentially an Rmw version of `load(..., .release)`, as direct `load` with `.release` order is not allowed.
             if (self.producer_sync.num_producer_waiting.fetchXor(0, .release) != 0) {
                 self.producer_sync.mutex.lock();
                 defer self.producer_sync.mutex.unlock();
-                // 总是在非批量生产的等待队列发送一个信号。
-                // 我们的mpsc channel鼓励使用仅单次生产而非强制批量生产，因此不会为判定是否存在单次生产进行更多状态保存与比较。
+                // Always signal the non-batch wait queue.
+                // Our MPSC channel encourages single production over exact batch, so we avoid extra state/comparisons for single vs. batch.
                 self.producer_sync.vacancy_avail_cond.signal();
                 if (self.producer_sync.smallest_batch_size != ~@as(usize, 0)) {
-                    // 如果存在批量生产，且当前的空闲空间已经允许批量生产的最小值，对批量生产队列广播唤醒，然后重新竞标批量最小值。
+                    // If batch producers exist and current vacancy allows the smallest batch size, broadcast to batch queue and reset smallest batch size.
                     if (self.producer_sync.smallest_batch_size <= self.mpsc_queue_ref.probeProduceVacancyForConsumer(consume_ticket.v +% 1)) {
                         self.producer_sync.vacancy_sufficient_cond.broadcast();
                         self.producer_sync.smallest_batch_size = ~@as(usize, 0);

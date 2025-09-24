@@ -1,6 +1,7 @@
-//! 多生产者，单消费者的工作队列。
-//! 实现为一个环形缓冲区，混合利用原子量与锁/条件量实现多线程安全。
-//! 其中，原子量为多生产者的核心安全手段，关键部分无锁。锁/条件量用于反压通知机制。
+//! A lock-free, multi-producer, single-consumer (MPSC) work queue.
+//! Implemented as a ring buffer, relying on atomic operations for thread safety.
+//! The backpressure waiting mechanism when the queue is empty/full is decoupled from the queue itself.
+//! `mpsc_channel.zig` contains a blocking notification implementation.
 
 const std = @import("std");
 const options = @import("mpsc_queue_options");
@@ -10,8 +11,8 @@ pub const runtime_safety = switch (@import("builtin").mode) {
     .ReleaseFast, .ReleaseSmall => false,
 };
 
-// 生产者只关心一件事：哪些是consumer已经消费完了的。
-// 消费者只关心一件事：自己即将声明的。
+// Producers only care about one thing: what the consumer has already consumed.
+// Consumers only care about one thing: what they are about to claim.
 fn local_cache(comptime Sequence: type) type {
     return struct {
         const Producer = struct {
@@ -26,11 +27,11 @@ fn local_cache(comptime Sequence: type) type {
     };
 }
 
-// 设置ticket.Produce与ticket.Consume两个本质相同的概念。
-// 将它们隔离开可以阻止生产者调用消费者的api，以及阻止消费者调用生产者的api。
-// 实际上，使用`enum(Sequence) {_}`可以很好地将一个整数包装为独有类型。
-// 但是，此处利用了结构体的优势，可以在安全检查模式下偷偷往里面塞本地cache，
-// 如此，这样可以在不在非安全模式检查的函数签名里添加额外的参数。
+// Set up `ticket.Produce` and `ticket.Consume` as two essentially identical concepts.
+// Isolating them prevents producers from calling consumer APIs, and vice versa.
+// In practice, using `enum(Sequence) {_}` could wrap an integer into a unique type.
+// However, here we leverage structs to sneak in local cache under safety check modes,
+// allowing extra parameters in function signatures without affecting non-safety modes.
 fn ticket(comptime Sequence: type) type {
     const ProducerLocal = local_cache(Sequence).Producer;
     const ConsumerLocal = local_cache(Sequence).Consumer;
@@ -58,10 +59,10 @@ const MpscQueueError = error{
     MpscQueueProductUnavailableForConsumer,
 };
 
-// 根据平台解析最适合的Sequence。允许高级使用者传入一个参数来自定义Sequence以重载解析而得的结果。
-// u8，u16不安全。若配置这些类型的Sequence，使用者必须确认自己的需求以后，通过构建系统关闭警告配置。
+// Resolve the most suitable Sequence based on the platform. Advanced users can pass a parameter to override the resolved result.
+// `u8` and `u16` are unsafe. If configuring these Sequence types, users must confirm their needs and disable warnings via the build system.
 fn ResolvedSequence(comptime SequenceTypeOverride: ?type) type {
-    // 之所以写成这种用blk的有些繁琐的形式，只是为了更好地让zls分析出它返回的是个类型（写成分别return，zls不能立即正确高亮）
+    // Written in this somewhat verbose block form just to better allow ZLS to analyze it as returning a type (separate returns confuse ZLS highlighting).
     return if (SequenceTypeOverride) |Override| blk: {
         switch (Override) {
             u8, u16 => if (options.enable_sequence_type_override_warning) @compileError(
@@ -70,7 +71,7 @@ fn ResolvedSequence(comptime SequenceTypeOverride: ?type) type {
                 \\To disable this warning, pass `.enable_sequence_type_override_warning = false` in the options.
                 \\
             ),
-            // 对于usize较小的平台，我们总体上信任usize足以在该平台下不易触发ABA现象，并允许用户对即使较小的usize进行重载。
+            // For platforms with smaller `usize`, we generally trust that `usize` is sufficient to avoid ABA issues on that platform, and allow overrides even for smaller usize.
             u32, u64, u128, usize => {},
             else => @compileError(
                 \\`SequenceTypeOverride` must be an unsigned integer to allow atomic operations (extern structs can contain). 
@@ -83,8 +84,8 @@ fn ResolvedSequence(comptime SequenceTypeOverride: ?type) type {
         if (@sizeOf(usize) >= 8) {
             break :blk usize;
         } else {
-            // 在所有小于64位的系统上（如32位），
-            // 为了绝对的环绕安全，我们默认牺牲一点性能，选择 u64。
+            // On all systems smaller than 64-bit (e.g., 32-bit),
+            // for absolute wrap-around safety, we default to sacrificing a bit of performance and choose `u64`.
             break :blk u64;
         }
     };
@@ -111,7 +112,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
             };
             const new_enum_field: std.builtin.Type.EnumField = .{
                 .name = tag_name,
-                .value = capacity_log2, // 将capacity_log2直接当做枚举标签值使用。
+                .value = capacity_log2, // Use `capacity_log2` directly as the enum tag value.
             };
             union_fields[i] = new_union_field;
             enum_fields[i] = new_enum_field;
@@ -219,7 +220,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
                     inline else => |instance| instance.publishProduced(produce_ticket, item_ref),
                 }
             } else {
-                // 在非runtime_safety下，希望这么做可以有助于通过内联来降低实际所需的参数数量。
+                // In non-`runtime_safety` modes, this helps with inlining to reduce actual parameter count.
                 self.publishProducedUnsafe(produce_ticket);
                 item_ref.* = undefined;
             }
@@ -240,7 +241,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
                     inline else => |instance| instance.releaseConsumed(consume_ticket, item_ref),
                 }
             } else {
-                // 在非runtime_safety下，希望这么做可以有助于通过内联来降低实际所需的参数数量。
+                // In non-`runtime_safety` modes, this helps with inlining to reduce actual parameter count.
                 self.releaseConsumedUnsafe(consume_ticket);
                 item_ref.* = undefined;
             }
@@ -251,7 +252,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
                     inline else => |instance| instance.invalidateConsumed(consume_ticket, item_ref),
                 }
             } else {
-                // 在非runtime_safety下，希望这么做可以有助于通过内联来降低实际所需的参数数量。
+                // In non-`runtime_safety` modes, this helps with inlining to reduce actual parameter count.
                 item_ref.* = undefined;
             }
         }
@@ -293,18 +294,17 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
         pub const ConsumeTicket = ticket(Sequence).Consume;
         pub const ProducerLocal = local_cache(Sequence).Producer;
         pub const ConsumerLocal = local_cache(Sequence).Consumer;
-        // 对于编译期泛型Slot，目前zig不支持对它设定整体的对齐。因此，只能通过设定它的第一个元素的对齐方式来设定整个结构体的对齐方式。
-        // 理论上，如果有内存重排优化导致item不再是第一个元素，将导致极大内存浪费，若需要确保避免这一点，需要设定为`extern struct`。
-        // 但是，这会带来极大的对外兼容困难。因此，只能信任编译器不会做愚蠢的优化。
-        // `_: void align(std.atomic.cache_line) = {},`学习自[SmpAllocator](https://github.com/ziglang/zig/blob/8e72a25285b5e782ee44828b6d1904d91fb16a29/lib/std/heap/SmpAllocator.zig#L59)
+        // For compile-time generic `Slot`, Zig currently doesn't support setting overall alignment. So, we set alignment via the first element.
+        // Theoretically, if memory reordering makes `_` not the first element, it could waste memory. To ensure avoidance, set as `extern struct`.
+        // But that brings major external compatibility issues. So, we trust the compiler won't do foolish optimizations.
+        // `_: void align(std.atomic.cache_line) = {},` inspired by [SmpAllocator](https://github.com/ziglang/zig/blob/8e72a25285b5e782ee44828b6d1904d91fb16a29/lib/std/heap/SmpAllocator.zig#L59)
         const Slot = struct {
             _: void align(std.atomic.cache_line) = {},
             item: T,
-            // XXX: 另一种可能的实现是，available设计为写入值为ticket >> capacity_log2。
-            // 消费者需要将`consumer_cursor >> capacity_log2`与available比较决定是否允许消费。
-            // 这种实现可能对内存有更极致的压缩。在某些边缘场景，可以避免Slot浪费一个缓存行的大小。
-            // 但考虑到绝大多数超过32字节的结构体的对齐往往是`usize`，
-            // 而Sequence的大小大多也是`usize`，因此这么做能确实生效的情景存疑。而移位的开销稳定存在。
+            // XXX: Alternative: `available` as `ticket >> capacity_log2`.
+            // Consumer compares `consumer_cursor >> capacity_log2` with `available`.
+            // This compresses memory extremely. In edge cases, avoids wasting a cache line per `Slot`.
+            // But most structs >32 bytes align to `usize`; Sequence is often `usize`, so dubious gains. Shifts add stable overhead.
             available: std.atomic.Value(Sequence),
         };
         pub const init: @This() = .{
@@ -340,36 +340,36 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
             };
         }
         fn probeProduceVacancy(cache_produce_cursor_to_claim: Sequence, cache_consume_cursor_to_release: Sequence) usize {
-            // 由于produce_cursor与consume_cursor都是缓存值，且consume_cursor一般比produce_cursor旧。
-            // 因此，可能存在差距过大，结果为负数的情况，此时判定为余量为0，故采用饱和减法。
-            // 在默认的Sequence长度u64下，即使produce_cursor每秒可以增加100亿，也需要50年才能环绕一周。
-            // 这意味着，除非某线程距离上次缓存consume_cursor过了50年才开始下一次操作，否则此处不可能有ABA现象。
+            // Since produce_cursor and consume_cursor are cached, and consume_cursor is generally older than produce_cursor.
+            // There may be cases where the difference is too large, resulting in negative values; treat as 0 vacancy using saturating subtraction.
+            // Under default u64 Sequence, even if produce_cursor increases by 10 billion per second, it takes 50 years to wrap around.
+            // This means no ABA issues unless a thread waits 50 years since last consume_cursor cache update.
             return capacity -| (cache_produce_cursor_to_claim -% cache_consume_cursor_to_release);
         }
         pub fn probeProduceVacancyForConsumer(self: *@This(), cache_consume_cursor_to_release: Sequence) usize {
             const cache_produce_cursor_to_claim = self.produce_cursor_to_claim.load(.acquire);
             return probeProduceVacancy(cache_produce_cursor_to_claim, cache_consume_cursor_to_release);
         }
-        // 三个API，分别代表1.申请一次生产；2.申请多次生产，但如果空间不足则依然成功并申请剩余空间；
-        // 3.申请多次生产，且必须确保一次性申请的内容是相邻的，如果空间不足则申请失败。
-        // XXX: 一种实现是创建统一的`claimProduceInner`，这三个API是对该内部函数的不同参数的包装。
-        // 但是，这种实现很可能无法被内联，导致了一些额外开销。这里的三个API的实现较为重复，以确保不会有额外的调用开销。
+        // Three APIs: 1. Claim one production; 2. Claim multiple, but succeed with remaining space if insufficient;
+        // 3. Claim multiple exactly, and fail if space is insufficient.
+        // XXX: One implementation could unify into `claimProduceInner`, with these as wrappers.
+        // But that might not inline, adding overhead. These three have redundant code to ensure no extra call costs.
         pub fn claimProduce(self: *@This(), cache: *ProducerLocal) !struct { ProduceTicket, *T } {
-            // 由于`produce_cursor`会进行后续cas比较，此处的检查只需要弱序即可。
+            // Since produce_cursor will be CAS-compared later, weak order is sufficient here.
             var cache_produce_cursor = self.produce_cursor_to_claim.load(.monotonic);
             var cas_result: ?Sequence = undefined;
             var new_produce_cursor: Sequence = undefined;
             while (do: {
-                // 缓存的`consume_cursor`与新获取的`produce_cursor`判定非满，则一定非满。
-                // 否则，读取`consume_cursor`，如果仍然判定满，才是满。
+                // Check non-full based on cached consume_cursor and new produce_cursor; if non-full, it's certain.
+                // Otherwise, load consume_cursor; if still full, it's full.
                 if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) == 0) {
-                    // 唯一与consume_cursor同步手段，`acquire`序必须。
+                    // Only sync with consume_cursor, must use `acquire` order.
                     cache.consume_cursor_to_release = self.consume_cursor_to_release.load(.acquire);
                     if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) == 0) return error.MpscQueueVacancyUnavailableForProducer;
                 }
                 new_produce_cursor = cache_produce_cursor +% 1;
-                // 此处内存序`acquire`即可，claim阶段没有需要发布给consumer的数据。
-                // ABA安全依赖于`Sequence`长度，参见`probeProduceVacancy`。
+                // `acquire` order here; claim phase has no data to publish to consumer.
+                // ABA safety relies on Sequence length, see `probeProduceVacancy`.
                 cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
                 break :do cas_result != null;
             }) {
@@ -382,8 +382,8 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
             if (runtime_safety) cache.unpublished_produce += 1;
             return .{ produce_ticket, &self.buf[produce_ticket.v & mask].item };
         }
-        // 返回一个`Tickets`，需要基于`Tickets`迭代地获取一个`Ticket`与一个item。每个`Ticket`需要分别publish
-        // 如果剩余空间不够，则申请剩余所有空间用于生产。
+        // Returns a `Tickets`; iterate over it to get individual `Ticket` and item. Each `Ticket` must be published separately.
+        // If space is insufficient, claim all remaining space for production.
         pub fn claimProduceMultiple(self: *@This(), count: usize, cache: *ProducerLocal) !ProduceTickets {
             std.debug.assert(count != 0);
             var cache_produce_cursor = self.produce_cursor_to_claim.load(.monotonic);
@@ -391,15 +391,15 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
             var new_produce_cursor: Sequence = undefined;
             var actual_count: usize = undefined;
             while (do: {
-                // 先检查最乐观情况：基于消费者的旧缓存，也能确认足以承载所有请求生产量的情况。
+                // First check optimistic case: old consumer cache confirms enough for all requested productions.
                 if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) < count) {
-                    // 若不是最乐观情况，更新消费者旧缓存，重新检查余量。
+                    // If not optimistic, update consumer cache and recheck availability.
                     cache.consume_cursor_to_release = self.consume_cursor_to_release.load(.acquire);
                     const produce_avail = probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release);
                     actual_count = if (produce_avail >= count) count else if (produce_avail == 0) return error.MpscQueueVacancyUnavailableForProducer else produce_avail;
                 } else actual_count = count;
                 new_produce_cursor = cache_produce_cursor +% actual_count;
-                // ABA安全依赖于`Sequence`长度，参见`probeProduceVacancy`。
+                // ABA safety relies on Sequence length, see `probeProduceVacancy`.
                 cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
                 break :do cas_result != null;
             }) {
@@ -412,23 +412,23 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
                 .cache = if (runtime_safety) cache else {},
             };
         }
-        // 如果剩余空间不够，直接失败。
+        // If space is insufficient, fail directly.
         pub fn claimProduceMultipleExact(self: *@This(), count: usize, cache: *ProducerLocal) !ProduceTickets {
             std.debug.assert(count != 0);
             var cache_produce_cursor = self.produce_cursor_to_claim.load(.monotonic);
             var cas_result: ?Sequence = undefined;
             var new_produce_cursor: Sequence = undefined;
             while (do: {
-                // 先检查最乐观情况：基于消费者的旧缓存，也能确认足以承载所有请求生产量的情况。
+                // First check optimistic case: old consumer cache confirms enough for all requested productions.
                 if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) < count) {
-                    // 若不是最乐观情况，更新消费者旧缓存，重新检查余量。
+                    // If not optimistic, update consumer cache and recheck availability.
                     cache.consume_cursor_to_release = self.consume_cursor_to_release.load(.acquire);
                     const produce_avail = probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release);
                     if (produce_avail == 0) return error.MpscQueueVacancyUnavailableForProducer;
                     if (produce_avail < count) return error.MpscQueueVacancyInsufficientForProducer;
                 }
                 new_produce_cursor = cache_produce_cursor +% count;
-                // ABA安全依赖于`Sequence`长度，参见`probeProduceVacancy`。
+                // ABA safety relies on Sequence length, see `probeProduceVacancy`.
                 cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
                 break :do cas_result != null;
             }) {
@@ -457,10 +457,10 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
         }
         pub fn publishProduced(self: *@This(), produce_ticket: ProduceTicket, item_ref: **T) void {
             if (runtime_safety) {
-                // 在`runtime_safety`下，确保不会重复`publish`同一个ticket。
+                // In `runtime_safety`, ensure no repeated publish of the same ticket.
                 const old_available = self.buf[produce_ticket.v & mask].available.load(.monotonic);
                 std.debug.assert((produce_ticket.v >> capacity_log2) == ((old_available >> capacity_log2) +% 1));
-                // 确保毒化的`item_ref`与ticket对应。
+                // Ensure `item_ref` to poison matches the ticket.
                 std.debug.assert(&self.buf[produce_ticket.v & mask].item == item_ref.*);
             }
             self.publishProducedUnsafe(produce_ticket);
