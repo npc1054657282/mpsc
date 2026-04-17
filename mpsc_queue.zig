@@ -99,7 +99,7 @@ test ResolvedSequence {
 pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type {
     const supported_capacity_log2_min = 5;
     const supported_capacity_log2_max = 20;
-    const Dispatcher = comptime blk: {
+    const Dispatcher: type = comptime blk: {
         var union_fields: [supported_capacity_log2_max - supported_capacity_log2_min + 1]std.builtin.Type.UnionField = undefined;
         var enum_fields: [supported_capacity_log2_max - supported_capacity_log2_min + 1]std.builtin.Type.EnumField = undefined;
         for (supported_capacity_log2_min..supported_capacity_log2_max + 1, 0..) |capacity_log2, i| {
@@ -117,7 +117,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
             union_fields[i] = new_union_field;
             enum_fields[i] = new_enum_field;
         }
-        const TagType = @Type(.{ .@"enum" = .{
+        const Tag: type = @Type(.{ .@"enum" = .{
             .tag_type = std.math.IntFittingRange(supported_capacity_log2_min, supported_capacity_log2_max),
             .fields = &enum_fields,
             .decls = &.{},
@@ -125,7 +125,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
         } });
         break :blk @Type(.{ .@"union" = .{
             .layout = .auto,
-            .tag_type = TagType,
+            .tag_type = Tag,
             .fields = &union_fields,
             .decls = &.{},
         } });
@@ -154,7 +154,7 @@ pub fn AnyMpscQueue(comptime T: type, comptime SequenceTypeOverride: ?type) type
                     const ConcreteMpscQueue = @typeInfo(@FieldType(Dispatcher, tag_name)).pointer.child;
                     comptime std.debug.assert(ConcreteMpscQueue == MpscQueue(T, capacity_log2, SequenceTypeOverride));
                     const instance = try allocator.create(ConcreteMpscQueue);
-                    instance.* = .init;
+                    instance.init();
                     return .{
                         .u = @unionInit(Dispatcher, tag_name, instance),
                     };
@@ -307,17 +307,22 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
             // But most structs >32 bytes align to `usize`; Sequence is often `usize`, so dubious gains. Shifts add stable overhead.
             available: std.atomic.Value(Sequence),
         };
-        pub const init: @This() = .{
-            .buf = @splat(.{ .item = undefined, .available = .init(~@as(Sequence, 0)) }),
-            .produce_cursor_to_claim = .init(0),
-            .consume_cursor_to_release = .init(0),
-            .safety = .{},
-        };
         const capacity = 1 << capacity_log2;
         const mask = capacity - 1;
         const SafetyChecks = if (runtime_safety) struct {
             consumer_local_cache_inited: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
         } else void;
+        pub fn init(self: *@This()) void {
+            self.* = .{
+                .buf = undefined,
+                .produce_cursor_to_claim = .init(0),
+                .consume_cursor_to_release = .init(0),
+                .safety = if (runtime_safety) .{} else {},
+            };
+            for (&self.buf) |*slot| {
+                slot.available = .init(~@as(Sequence, 0));
+            }
+        }
         pub fn getCapacity(_: *@This()) usize {
             return capacity;
         }

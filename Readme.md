@@ -643,4 +643,4 @@ pub fn releaseConsumedUnsafe(self: *@This(), consume_ticket: ConsumeTicket) void
 
 The key ideas for implementing MPSC have been outlined here. For source code implementation details based on these ideas, refer to this repository.
 
-After installing the "Zig Language" plugin in VSCode, use `zig build test` to run tests.
+After installing the "Zig Language" plugin in VSCode, select 0.15.2 version, use `zig build test` to run tests.
