@@ -659,4 +659,4 @@ pub fn releaseConsumedUnsafe(self: *@This(), consume_ticket: ConsumeTicket) void
 
 实现mpsc的关键思路已经基本在此阐述。基于此思路实现的mpsc源码实现细节可在本仓库参考。
 
-在vscode安装`Zig Language`插件后，使用`zig build test`可以测试结果。
+在vscode安装`Zig Language`插件，选择0.15.2版本后，使用`zig build test`可以测试结果。
