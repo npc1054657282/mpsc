@@ -169,9 +169,9 @@ pub fn claimProduce(self: *@This(), cache: *ProducerLocal) !struct { ProduceTick
             if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) == 0) return error.MpscQueueVacancyUnavailableForProducer;
         }
         new_produce_cursor = cache_produce_cursor +% 1;
-        // 此处内存序`acquire`即可，claim阶段没有需要发布给consumer的数据。
+        // claim阶段没有需要发布给consumer的数据（`probeProduceVacancyForConsumer`不需要尽可能新的数据），生产者cas竞争仅需要原子语义不需要内存可见性语义。
         // ABA安全依赖于`Sequence`长度，参见`probeProduceVacancy`。
-        cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
+        cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .monotonic, .monotonic);
         break :do cas_result != null;
     }) {
         cache_produce_cursor = cas_result.?;
@@ -189,7 +189,7 @@ pub fn claimProduce(self: *@This(), cache: *ProducerLocal) !struct { ProduceTick
 
 另一种现实实现中相当罕见，但理论上并非不可能的行为：允许短暂的超车。
 
-这种方案的思想是：利用原子量`fetch add`直接预定生产行为，而不进行可能需要失败重置的cas行为。显然，这种行为并不安全，可能导致“超车”。
+这种方案的思想是：利用原子量`fetch_add`直接预定生产行为，而不进行可能需要失败重置的cas行为。显然，这种行为并不安全，可能导致“超车”。
 
 假定一个场景：生产者当前最新的申请游标是127，而消费者游标为0。此时，仅剩最后一个位置，多个生产者为此竞争——它们都认为此刻队列未满，并一起执行`fetch_add`。毫无疑问，它们都会成功，且有生产者会超车。但是，如果我们容忍申请到的“超车”槽位是允许行为的一部分，并把处理责任交给调用者，让调用者自行等待槽位可用呢？
 

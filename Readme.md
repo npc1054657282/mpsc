@@ -171,9 +171,9 @@ pub fn claimProduce(self: *@This(), cache: *ProducerLocal) !struct { ProduceTick
             if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) == 0) return error.MpscQueueVacancyUnavailableForProducer;
         }
         new_produce_cursor = cache_produce_cursor +% 1;
-        // Check non-full based on cached consume_cursor and new produce_cursor; if non-full, it's certain.
-        // Otherwise, load consume_cursor; if still full, it's full.
-        cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
+        // `monotonic` order here; claim phase has no data to publish to consumer. `probeProduceVacancyForConsumer` needn't the latest data.
+        // ABA safety relies on Sequence length, see `probeProduceVacancy`.
+        cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .monotonic, .monotonic);
         break :do cas_result != null;
     }) {
         cache_produce_cursor = cas_result.?;

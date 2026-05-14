@@ -352,7 +352,7 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
             return capacity -| (cache_produce_cursor_to_claim -% cache_consume_cursor_to_release);
         }
         pub fn probeProduceVacancyForConsumer(self: *@This(), cache_consume_cursor_to_release: Sequence) usize {
-            const cache_produce_cursor_to_claim = self.produce_cursor_to_claim.load(.acquire);
+            const cache_produce_cursor_to_claim = self.produce_cursor_to_claim.load(.monotonic);
             return probeProduceVacancy(cache_produce_cursor_to_claim, cache_consume_cursor_to_release);
         }
         // Three APIs: 1. Claim one production; 2. Claim multiple, but succeed with remaining space if insufficient;
@@ -373,9 +373,9 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
                     if (probeProduceVacancy(cache_produce_cursor, cache.consume_cursor_to_release) == 0) return error.MpscQueueVacancyUnavailableForProducer;
                 }
                 new_produce_cursor = cache_produce_cursor +% 1;
-                // `acquire` order here; claim phase has no data to publish to consumer.
+                // `monotonic` order here; claim phase has no data to publish to consumer. `probeProduceVacancyForConsumer` needn't the latest data.
                 // ABA safety relies on Sequence length, see `probeProduceVacancy`.
-                cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
+                cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .monotonic, .monotonic);
                 break :do cas_result != null;
             }) {
                 cache_produce_cursor = cas_result.?;
@@ -405,7 +405,7 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
                 } else actual_count = count;
                 new_produce_cursor = cache_produce_cursor +% actual_count;
                 // ABA safety relies on Sequence length, see `probeProduceVacancy`.
-                cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
+                cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .monotonic, .monotonic);
                 break :do cas_result != null;
             }) {
                 cache_produce_cursor = cas_result.?;
@@ -434,7 +434,7 @@ pub fn MpscQueue(comptime T: type, comptime capacity_log2: u8, comptime Sequence
                 }
                 new_produce_cursor = cache_produce_cursor +% count;
                 // ABA safety relies on Sequence length, see `probeProduceVacancy`.
-                cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .acquire, .monotonic);
+                cas_result = self.produce_cursor_to_claim.cmpxchgWeak(cache_produce_cursor, new_produce_cursor, .monotonic, .monotonic);
                 break :do cas_result != null;
             }) {
                 cache_produce_cursor = cas_result.?;
